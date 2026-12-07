@@ -1008,7 +1008,7 @@ impl PyLazyFrame {
 
         ldf.logical_plan = DslPlan::Sink {
             input: Arc::new(ldf.logical_plan),
-            payload: SinkType::Iceberg(sink_state),
+            payload: SinkType::Iceberg(Box::new(sink_state)),
         };
 
         Ok(ldf.into())
