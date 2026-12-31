@@ -188,6 +188,41 @@ class _RewriteManifests:
     spec_id: int | None
 
 
+@dataclass(kw_only=True)
+class _ExpireSnapshots:
+    """In place of `replace_files`: the commit expires snapshots of the table.
+
+    The sink gets no rows, and writes no files. The commit tags no snapshot: sent
+    again, it expires what is left to expire, which after a first commit is nothing.
+    """
+
+    # the table for the commit, also with dots in a part of its name
+    identifier: tuple[str, ...]
+    older_than_ms: int | None
+    retain_last: int | None
+    snapshot_ids: list[int]
+
+
+@dataclass(kw_only=True)
+class _RemoveOrphanFiles:
+    """In place of `replace_files`: the commit removes the table's orphan files.
+
+    The sink gets no rows, and writes no files. The table itself is not committed to.
+    """
+
+    # the table for the commit, also with dots in a part of its name
+    identifier: tuple[str, ...]
+    older_than_ms: int | None
+    location: str | None
+    equal_schemes: dict[str, str]
+    equal_authorities: dict[str, str]
+    prefix_mismatch_mode: str
+
+
+# In place of `replace_files`: a table procedure, which is all its sink's commit does.
+_Procedure: TypeAlias = _RewriteManifests | _ExpireSnapshots | _RemoveOrphanFiles
+
+
 class _PositionDeletes(_HandBack):
     """In place of `replace_files`: the sink writes position delete files.
 
@@ -2188,12 +2223,7 @@ class IcebergSinkState:
     write_dirs: _WriteDirs | None
     # Data files the commit replaces, instead of appending or overwriting.
     replace_files: (
-        _ReplaceFiles
-        | _HandBack
-        | _CompactFiles
-        | _RewriteManifests
-        | _ReplaceTable
-        | None
+        _ReplaceFiles | _HandBack | _CompactFiles | _Procedure | _ReplaceTable | None
     ) = None
     # The sink's files are committed with those of the other sinks that have the same
     # `sink_uuid_str`, not by `commit()`. For engines, which can't read `replace_files`.
@@ -2222,7 +2252,7 @@ class IcebergSinkState:
             _ReplaceFiles
             | _HandBack
             | _CompactFiles
-            | _RewriteManifests
+            | _Procedure
             | _ReplaceTable
             | None
         ) = None,
@@ -2423,7 +2453,7 @@ class IcebergSinkState:
 
     def _table_identifier(self) -> str | tuple[str, ...]:
         """The table in its catalog: maintenance keeps the parts of its name."""
-        if isinstance(self.replace_files, (_CompactFiles, _RewriteManifests)):
+        if isinstance(self.replace_files, _CompactFiles | _Procedure):
             # `table_name` would be split at the dots in a part
             return self.replace_files.identifier
         return self.table_name
@@ -2554,7 +2584,7 @@ class IcebergSinkState:
 
         if isinstance(self.replace_files, _PositionDeletes):
             return self._attach_position_deletes(plf, table, write_dir)
-        if isinstance(self.replace_files, _RewriteManifests) or (
+        if isinstance(self.replace_files, _Procedure) or (
             isinstance(self.replace_files, _CompactFiles)
             and not self.replace_files.replace.data_files
         ):
@@ -2919,6 +2949,40 @@ class IcebergSinkState:
             )
             if rewritten:
                 table.refresh()
+            return
+
+        if isinstance(self.replace_files, _ExpireSnapshots):
+            from polars.io.iceberg._maintenance import expire_snapshots
+
+            # no one gets the counts or a warning from here: files that stay fail it
+            deleted = expire_snapshots(
+                table,
+                older_than_ms=self.replace_files.older_than_ms,
+                retain_last=self.replace_files.retain_last,
+                snapshot_ids=self.replace_files.snapshot_ids,
+                name=".".join(self.replace_files.identifier),
+                strict=True,
+            )
+            if verbose:
+                eprint(f"IcebergSinkState[commit]: expired snapshots: {deleted}")
+            return
+
+        if isinstance(self.replace_files, _RemoveOrphanFiles):
+            from polars.io.iceberg._maintenance import remove_orphan_files
+
+            orphans = remove_orphan_files(
+                table,
+                older_than_ms=self.replace_files.older_than_ms,
+                location=self.replace_files.location,
+                dry_run=False,
+                equal_schemes=self.replace_files.equal_schemes,
+                equal_authorities=self.replace_files.equal_authorities,
+                prefix_mismatch_mode=self.replace_files.prefix_mismatch_mode,
+                name=".".join(self.replace_files.identifier),
+                strict=True,
+            )
+            if verbose:
+                eprint(f"IcebergSinkState[commit]: removed {len(orphans)} orphan files")
             return
 
         original_metadata_location = table.metadata_location
