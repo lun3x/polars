@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from polars.io.iceberg._sink import (
         IcebergSinkState,
         _IcebergSinkedFile,
+        _Procedure,
         _ReplaceFiles,
     )
     from polars.lazyframe import LazyFrame
@@ -894,16 +895,26 @@ def rewrite_manifests_sink(
     `identifier` is `table` in the catalog named `catalog`, which every process
     resolves.
     """
-    from polars.io.iceberg._sink import IcebergSinkState, _RewriteManifests
+    from polars.io.iceberg._sink import _RewriteManifests
+
+    procedure = _RewriteManifests(identifier=identifier, spec_id=spec_id)
+    return _procedure_sink(table, catalog, procedure)
+
+
+def _procedure_sink(
+    table: pyiceberg.table.Table, catalog: str, procedure: _Procedure
+) -> LazyFrame:
+    """A sink that writes nothing, and whose commit runs `procedure` on `table`."""
+    from polars.io.iceberg._sink import IcebergSinkState
     from polars.lazyframe import LazyFrame
 
     state = IcebergSinkState.new(
-        ".".join(identifier),
-        catalog=catalog,
-        replace_files=_RewriteManifests(identifier=identifier, spec_id=spec_id),
+        ".".join(procedure.identifier), catalog=catalog, replace_files=procedure
     )
     # this process has the table loaded
     state.table_ = NoPickleOption(table)
+    # another process loads it by its name: the commit is for this table only
+    state.table_uuid = str(table.metadata.table_uuid)
     return state.attach_sink(LazyFrame())
 
 
@@ -920,27 +931,22 @@ def expire_snapshots_sink(
     A sink that writes nothing, and whose commit is an `expire_snapshots`.
 
     As `rewrite_manifests_sink`. A table whose snapshots cannot be expired is refused
-    here already, before the engine runs anything.
+    here already, before the engine runs anything, and so are `snapshot_ids` it does
+    not have: the commit takes one that is missing for expired.
     """
-    from polars.io.iceberg._sink import IcebergSinkState, _ExpireSnapshots
-    from polars.lazyframe import LazyFrame
+    from polars.io.iceberg._sink import _ExpireSnapshots
 
     name = ".".join(identifier)
     _refuse_without_gc(table.metadata, name)
     _refuse_refs_loading(table, name)
-    state = IcebergSinkState.new(
-        name,
-        catalog=catalog,
-        replace_files=_ExpireSnapshots(
-            identifier=identifier,
-            older_than_ms=older_than_ms,
-            retain_last=retain_last,
-            snapshot_ids=snapshot_ids,
-        ),
+    _refuse_unknown_snapshots(table.metadata, snapshot_ids, name)
+    procedure = _ExpireSnapshots(
+        identifier=identifier,
+        older_than_ms=older_than_ms,
+        retain_last=retain_last,
+        snapshot_ids=snapshot_ids,
     )
-    # this process has the table loaded
-    state.table_ = NoPickleOption(table)
-    return state.attach_sink(LazyFrame())
+    return _procedure_sink(table, catalog, procedure)
 
 
 def remove_orphan_files_sink(
@@ -960,27 +966,20 @@ def remove_orphan_files_sink(
     As `rewrite_manifests_sink`. A table whose orphan files cannot be removed is
     refused here already, before the engine runs anything.
     """
-    from polars.io.iceberg._sink import IcebergSinkState, _RemoveOrphanFiles
-    from polars.lazyframe import LazyFrame
+    from polars.io.iceberg._sink import _RemoveOrphanFiles
 
     name = ".".join(identifier)
     _refuse_without_gc(table.metadata, name, _ORPHANS_REFUSED)
     _refuse_refs_loading(table, name, _ORPHANS_REFUSED)
-    state = IcebergSinkState.new(
-        name,
-        catalog=catalog,
-        replace_files=_RemoveOrphanFiles(
-            identifier=identifier,
-            older_than_ms=older_than_ms,
-            location=location,
-            equal_schemes=equal_schemes,
-            equal_authorities=equal_authorities,
-            prefix_mismatch_mode=prefix_mismatch_mode,
-        ),
+    procedure = _RemoveOrphanFiles(
+        identifier=identifier,
+        older_than_ms=older_than_ms,
+        location=location,
+        equal_schemes=equal_schemes,
+        equal_authorities=equal_authorities,
+        prefix_mismatch_mode=prefix_mismatch_mode,
     )
-    # this process has the table loaded
-    state.table_ = NoPickleOption(table)
-    return state.attach_sink(LazyFrame())
+    return _procedure_sink(table, catalog, procedure)
 
 
 def plan_rewrite_data_files(
@@ -1411,6 +1410,7 @@ def expire_snapshots(
     snapshot_ids: list[int],
     name: str,
     strict: bool = False,
+    missing_ok: bool = False,
 ) -> ExpiredFiles:
     """
     Expire snapshots of `table` as Iceberg's `expire_snapshots`, in one commit.
@@ -1418,23 +1418,22 @@ def expire_snapshots(
     Each branch keeps its ancestors newer than its maximum snapshot age (default:
     `older_than`) or among its newest minimum number (default: `retain_last`). Refs
     older than their maximum ref age go, never `main`. Snapshots no ref reaches are
-    kept while newer than `older_than`. `snapshot_ids` are expired too. Then the files
-    only expired snapshots referenced are deleted, and counted. Files that could not be
-    deleted are a warning, or with `strict` an error: the snapshots stay expired.
+    kept while newer than `older_than`. `snapshot_ids` are expired too: one the table
+    does not have is an error, or with `missing_ok` expired already (the ids were
+    checked before, and this may be their second expiry). Then the files only expired
+    snapshots referenced are deleted, and counted. Files that could not be deleted are
+    a warning, or with `strict` an error, as then are files that could not be found:
+    the snapshots stay expired.
     """
     from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
     from pyiceberg.table import TableProperties
     from pyiceberg.utils.properties import property_as_int
 
-    from polars.exceptions import InvalidOperationError
-
     properties = table.metadata.properties
     _refuse_without_gc(table.metadata, name)
     _refuse_refs_loading(table, name)
-    for snapshot_id in snapshot_ids:
-        if table.metadata.snapshot_by_id(snapshot_id) is None:
-            msg = f"snapshot {snapshot_id} of table '{name}' not found"
-            raise InvalidOperationError(msg)
+    if not missing_ok:
+        _refuse_unknown_snapshots(table.metadata, snapshot_ids, name)
 
     retries = max(
         0,
@@ -1532,6 +1531,17 @@ def _refuse_without_gc(
             "belong to other tables)"
         )
         raise InvalidOperationError(msg)
+
+
+def _refuse_unknown_snapshots(
+    metadata: TableMetadata, snapshot_ids: list[int], name: str
+) -> None:
+    from polars.exceptions import InvalidOperationError
+
+    for snapshot_id in snapshot_ids:
+        if metadata.snapshot_by_id(snapshot_id) is None:
+            msg = f"snapshot {snapshot_id} of table '{name}' not found"
+            raise InvalidOperationError(msg)
 
 
 def _refuse_refs_loading(
@@ -1724,7 +1734,9 @@ def _delete_expired_files(
     now uses it, in any role, under any name it may have (`_path_names`). Only the
     manifests of removed snapshots that no kept
     snapshot lists are read in full; kept manifests are read only while candidate files
-    remain. If a kept snapshot's manifests cannot be read, nothing is deleted.
+    remain. If a kept snapshot's manifests cannot be read, nothing is deleted. What a
+    removed snapshot listed and cannot be read names no files to delete: with `strict`
+    that is an error, after the files that were found are deleted.
     """
     from pyiceberg.manifest import DataFileContent
     from pyiceberg.utils.concurrent import ExecutorFactory
@@ -1785,6 +1797,7 @@ def _delete_expired_files(
     # Candidates: what removed snapshots referenced, that no kept one lists.
     lists: dict[str, str] = {}
     manifests: dict[str, Any] = {}
+    unread = 0
     for snapshot in removed:
         try:
             for manifest in snapshot.manifests(io):
@@ -1792,6 +1805,7 @@ def _delete_expired_files(
                     manifests.setdefault(manifest.manifest_path, manifest)
         except Exception:
             # An unreadable removed snapshot's files are not candidates.
+            unread += 1
             continue
         if unkept(snapshot.manifest_list):
             lists[snapshot.manifest_list] = snapshot.manifest_list
@@ -1804,6 +1818,7 @@ def _delete_expired_files(
 
     files: dict[str, tuple[str, DataFileContent]] = {}
     for entries in executor.map(_or_none(live), list(manifests.values())):
+        unread += entries is None
         for path, content in entries or []:
             if unkept(path):
                 files.setdefault(path, (path, content))
@@ -1882,6 +1897,13 @@ def _delete_expired_files(
             f"expired snapshots of table '{name}', but {failed} of their files could "
             "not be deleted",
             strict=strict,
+        )
+    if unread and strict:
+        _not_deleted(
+            f"expired snapshots of table '{name}', but {unread} of their manifest "
+            "lists and manifests could not be read: the files those list were not "
+            "deleted",
+            strict=True,
         )
     return deleted
 

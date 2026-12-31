@@ -12327,7 +12327,7 @@ def test_plan_call_nothing_to_compact(
     assert unreferenced_parquet_files(lake, "tpch", table) == set()
 
 
-def expired_table(lake: CountingCatalog) -> str:
+def prepare_expire_snapshots_call(lake: CountingCatalog) -> str:
     """A `CALL` that expires the two older of the three snapshots of `lineitem`."""
     ctx = lake_ctx(lake)
     ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
@@ -12341,7 +12341,7 @@ def test_plan_call_expire_snapshots(
     lake_by_name: CountingCatalog, tmp_path: Path
 ) -> None:
     lake = lake_by_name
-    call = expired_table(lake)
+    call = prepare_expire_snapshots_call(lake)
     old = snapshot_ids(lake, "tpch", "lineitem")
     files = table_files(tmp_path, "tpch", "lineitem")
     before = lake.load_table(("tpch", "lineitem")).metadata
@@ -12374,7 +12374,7 @@ def test_plan_call_expire_snapshots_sent_again_after_no_file_was_deleted(
     import polars.io.iceberg._maintenance as maintenance
 
     lake = lake_by_name
-    call = expired_table(lake)
+    call = prepare_expire_snapshots_call(lake)
     files = table_files(tmp_path, "tpch", "lineitem")
     [(state, sinked)] = run_apart(call, elsewhere=True)
     again = pickle.loads(pickle.dumps(state))
@@ -12449,7 +12449,7 @@ def test_plan_call_expire_snapshots_fails_if_files_stay(
     from polars.exceptions import ComputeError
 
     lake = lake_by_name
-    call = expired_table(lake)
+    call = prepare_expire_snapshots_call(lake)
     files = table_files(tmp_path, "tpch", "lineitem")
     [(state, sinked)] = run_apart(call, elsewhere=True)
     again = pickle.loads(pickle.dumps(state))
@@ -12492,6 +12492,140 @@ def test_plan_call_remove_orphan_files_fails_if_files_stay(
     # sent again with storage that deletes, the orphan goes
     again.commit(sinked)
     assert not stray.exists()
+
+
+@pytest.mark.write_disk
+def test_plan_call_expire_snapshots_sent_again_after_a_write(
+    lake_by_name: CountingCatalog,
+) -> None:
+    lake = lake_by_name
+    call = prepare_expire_snapshots_call(lake)
+    [(state, sinked)] = run_apart(call, elsewhere=True)
+    again = pickle.loads(pickle.dumps(state))
+    state.commit(sinked)
+    [head] = snapshot_ids(lake, "tpch", "lineitem")
+    lake_ctx(lake).execute("INSERT INTO lineitem VALUES (4, 'd')")
+
+    # sent again, it is the same call on the table as it is now: the snapshot before
+    # the write is older than its `older_than` too
+    again.commit(sinked)
+    [written] = snapshot_ids(lake, "tpch", "lineitem")
+    assert written != head
+    assert table_rows(lake, "tpch", "lineitem") == [(2, "b"), (3, "c"), (4, "d")]
+
+
+@pytest.mark.write_disk
+def test_plan_call_expire_snapshots_by_id_sent_again(
+    lake_by_name: CountingCatalog,
+) -> None:
+    lake = lake_by_name
+    prepare_expire_snapshots_call(lake)
+    old = snapshot_ids(lake, "tpch", "lineitem")
+    call = (
+        "CALL lake.system.expire_snapshots('tpch.lineitem', snapshot_ids => array({}))"
+    )
+
+    # an id the table does not have is refused when planned
+    with pytest.raises(
+        InvalidOperationError, match=r"snapshot 1 of table 'tpch\.lineitem' not found"
+    ):
+        plan_call(call.format(1))
+
+    [(state, sinked)] = run_apart(call.format(old[0]), elsewhere=True)
+    again = pickle.loads(pickle.dumps(state))
+    state.commit(sinked)
+    assert snapshot_ids(lake, "tpch", "lineitem") == old[1:]
+    after = lake.load_table(("tpch", "lineitem")).metadata
+
+    # the answer to the first commit was lost, so it is sent again: the id is gone
+    again.commit(sinked)
+    assert lake.load_table(("tpch", "lineitem")).metadata == after
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("unreadable", ["manifest list", "manifest"])
+def test_plan_call_expire_snapshots_fails_if_files_are_not_found(
+    lake_by_name: CountingCatalog, tmp_path: Path, unreadable: str
+) -> None:
+    from pyiceberg.manifest import ManifestFile
+    from pyiceberg.table.snapshots import Snapshot
+
+    from polars.exceptions import ComputeError
+
+    lake = lake_by_name
+    call = prepare_expire_snapshots_call(lake)
+    table = lake.load_table(("tpch", "lineitem"))
+    *expired, head = snapshot_ids(lake, "tpch", "lineitem")
+    kept = {m.manifest_path for m in table.snapshot_by_id(head).manifests(table.io)}
+    data_files = {
+        f for f in table_files(tmp_path, "tpch", "lineitem") if f.suffix == ".parquet"
+    }
+    [(state, sinked)] = run_apart(call, elsewhere=True)
+    again = pickle.loads(pickle.dumps(state))
+
+    read_list = Snapshot.manifests
+    read_manifest = ManifestFile.fetch_manifest_entry
+    denied = "AccessDenied"
+
+    def manifests(self: Any, io: Any) -> Any:
+        if self.snapshot_id in expired:
+            raise PermissionError(denied)
+        return read_list(self, io)
+
+    def entries(self: Any, io: Any, discard_deleted: bool = True) -> Any:
+        if self.manifest_path not in kept:
+            raise PermissionError(denied)
+        return read_manifest(self, io, discard_deleted=discard_deleted)
+
+    # what the expired snapshots listed cannot be read, so their files are not found:
+    # as with a refused delete, nobody would learn that they stay
+    with pytest.MonkeyPatch.context() as m:
+        if unreadable == "manifest list":
+            m.setattr(Snapshot, "manifests", manifests)
+        else:
+            m.setattr(ManifestFile, "fetch_manifest_entry", entries)
+        with pytest.raises(ComputeError, match="could not be read"):
+            state.commit(sinked)
+    # the snapshots are expired all the same, and their data files are orphans now
+    assert snapshot_ids(lake, "tpch", "lineitem") == [head]
+    assert data_files <= table_files(tmp_path, "tpch", "lineitem")
+
+    # sent again, there is nothing left to expire
+    again.commit(sinked)
+    assert table_rows(lake, "tpch", "lineitem") == [(2, "b"), (3, "c")]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    "procedure", ["rewrite_manifests", "expire_snapshots", "remove_orphan_files"]
+)
+def test_plan_call_commit_refused_on_another_table(
+    lake_by_name: CountingCatalog, tmp_path: Path, procedure: str
+) -> None:
+    lake = lake_by_name
+    # `orders` has snapshots to expire, manifests to rewrite, and an orphan
+    for _ in range(2):
+        TABLES["tpch", "orders"].write_iceberg(
+            lake.load_table(("tpch", "orders")), mode="append"
+        )
+    stray = tmp_path / "tpch" / "orders" / "data" / "failed-run" / "x.parquet"
+    stray.parent.mkdir(parents=True)
+    stray.write_bytes(b"x")
+    aged(stray)
+    args = f", older_than => {LATER}" if procedure == "expire_snapshots" else ""
+    call = f"CALL lake.system.{procedure}('tpch.lineitem'{args})"
+    [(state, sinked)] = run_apart(call, elsewhere=True)
+
+    # before the commit, another table gets the name
+    lake.rename_table(("tpch", "lineitem"), ("tpch", "lineitem_old"))
+    lake.rename_table(("tpch", "orders"), ("tpch", "lineitem"))
+    before = lake.load_table(("tpch", "lineitem")).metadata
+    assert len(before.snapshots) == 3
+
+    with pytest.raises(InvalidOperationError, match="another table has its name now"):
+        state.commit(sinked)
+    assert lake.load_table(("tpch", "lineitem")).metadata == before
+    assert stray.exists()
 
 
 @pytest.mark.write_disk

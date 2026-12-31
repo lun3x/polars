@@ -200,8 +200,10 @@ class _RewriteManifests:
 class _ExpireSnapshots:
     """In place of `replace_files`: the commit expires snapshots of the table.
 
-    The sink gets no rows, and writes no files. The commit tags no snapshot: sent
-    again, it expires what is left to expire, which after a first commit is nothing.
+    The sink gets no rows, and writes no files. The commit tags no snapshot, so sent
+    again it is the same call again, on the table as it is then: `snapshot_ids` that
+    are gone are skipped, and snapshots that have become old enough since the first
+    commit (time passed, or a write replaced the newest) are expired too.
     """
 
     # the table for the commit, also with dots in a part of its name
@@ -216,6 +218,8 @@ class _RemoveOrphanFiles:
     """In place of `replace_files`: the commit removes the table's orphan files.
 
     The sink gets no rows, and writes no files. The table itself is not committed to.
+    Sent again, the commit is the same call again: it removes the files that are
+    orphans then, also those that have become old enough since the first commit.
     """
 
     # the table for the commit, also with dots in a part of its name
@@ -228,6 +232,7 @@ class _RemoveOrphanFiles:
 
 
 # In place of `replace_files`: a table procedure, which is all its sink's commit does.
+# The commit runs it on the table it was planned for (`table_uuid`), or not at all.
 _Procedure: TypeAlias = _RewriteManifests | _ExpireSnapshots | _RemoveOrphanFiles
 
 
@@ -2951,6 +2956,9 @@ class IcebergSinkState:
                 eprint("IcebergSinkState[commit]: already committed, skipping")
             return
 
+        if isinstance(self.replace_files, _Procedure):
+            self._check_planned_table(table.metadata)
+
         if isinstance(self.replace_files, _RewriteManifests):
             from polars.io.iceberg._maintenance import rewrite_manifests
 
@@ -2974,6 +2982,8 @@ class IcebergSinkState:
                 snapshot_ids=self.replace_files.snapshot_ids,
                 name=".".join(self.replace_files.identifier),
                 strict=True,
+                # checked when planned: a missing one was expired by a first commit
+                missing_ok=True,
             )
             if verbose:
                 eprint(f"IcebergSinkState[commit]: expired snapshots: {deleted}")
@@ -3372,6 +3382,17 @@ class IcebergSinkState:
     def _landed(self) -> None:
         """Mark the commit landed, so its written files are never removed."""
         self.committed = True
+
+    def _check_planned_table(self, metadata: TableMetadata) -> None:
+        """Raise if the table is not the one a procedure was planned for."""
+        from polars.exceptions import InvalidOperationError
+
+        if self.table_uuid is not None and str(metadata.table_uuid) != self.table_uuid:
+            msg = (
+                f"table '{self.table_name}' is not the table this call was planned "
+                "for: another table has its name now"
+            )
+            raise InvalidOperationError(msg)
 
     def _check_base(self, metadata: TableMetadata) -> None:
         """Raise if the table is not the one the files were written for."""
